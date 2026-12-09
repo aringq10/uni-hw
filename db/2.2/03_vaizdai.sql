@@ -56,20 +56,54 @@ FROM
 GROUP BY 1, 2;
 
 -- ----------------------------------------------------------------------------
--- MATERIALIZUOTA VIRTUALIOJI LENTELĖ: skrydžių užimtumas.
+-- MATERIALIZUOTA VIRTUALIOJI LENTELĖ: agreguota maršrutų statistika.
 -- ----------------------------------------------------------------------------
-CREATE MATERIALIZED VIEW mv_skrydziu_uzimtumas AS
+CREATE MATERIALIZED VIEW mv_marsrutu_statistika AS
+WITH skrydziai_agg AS (
+    SELECT
+        s.marsruto_id,
+        COUNT(*)                              AS skrydziu_skaicius,
+        SUM(l.vietu_skaicius)                 AS bendras_vietu_skaicius,
+        ROUND(AVG(s.velavimas), 1)            AS vidutinis_velavimas
+    FROM
+        skrydis  AS s
+        JOIN lektuvas AS l ON l.id = s.lektuvo_id
+    GROUP BY s.marsruto_id
+),
+bilietai_agg AS (
+    SELECT
+        s.marsruto_id,
+        COUNT(*) AS parduota_bilietu
+    FROM
+        bilietas AS b
+        JOIN skrydis AS s ON s.id = b.skrydzio_id
+    GROUP BY s.marsruto_id
+),
+bagazas_agg AS (
+    SELECT
+        s.marsruto_id,
+        SUM(bg.svoris) AS bendras_bagazo_svoris
+    FROM
+        bagazas AS bg
+        JOIN skrydis AS s ON s.id = bg.skrydzio_id
+    GROUP BY s.marsruto_id
+)
 SELECT
-    s.id AS skrydzio_id,
+    m.id                  AS marsruto_id,
     m.isvykimo_vieta,
     m.atvykimo_vieta,
-    s.isvykimo_data,
-    l.vietu_skaicius,
-    COUNT(b.kliento_id) AS parduota_bilietu,
-    l.vietu_skaicius - COUNT(b.kliento_id) AS laisvu_vietu
+    COALESCE(sk.skrydziu_skaicius, 0)      AS skrydziu_skaicius,
+    COALESCE(sk.bendras_vietu_skaicius, 0) AS bendras_vietu_skaicius,
+    COALESCE(bl.parduota_bilietu, 0)       AS parduota_bilietu,
+    ROUND(
+        100.0 * COALESCE(bl.parduota_bilietu, 0)
+        / NULLIF(sk.bendras_vietu_skaicius, 0),
+        1
+    )                                      AS uzimtumas_proc,
+    COALESCE(sk.vidutinis_velavimas, 0)    AS vidutinis_velavimas,
+    COALESCE(bg.bendras_bagazo_svoris, 0)  AS bendras_bagazo_svoris
 FROM
-    skrydis            AS s
-    JOIN marsrutas     AS m ON m.id = s.marsruto_id
-    JOIN lektuvas      AS l ON l.id = s.lektuvo_id
-    LEFT JOIN bilietas AS b ON b.skrydzio_id = s.id
-GROUP BY 1, 2, 3, 4, 5;
+    marsrutas AS m
+    LEFT JOIN skrydziai_agg AS sk ON sk.marsruto_id = m.id
+    LEFT JOIN bilietai_agg  AS bl ON bl.marsruto_id = m.id
+    LEFT JOIN bagazas_agg   AS bg ON bg.marsruto_id = m.id;

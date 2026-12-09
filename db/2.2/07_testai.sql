@@ -69,9 +69,9 @@ SELECT * FROM v_klientu_skrydziai ORDER BY kliento_id, skrydzio_id;
 \echo 'Bagažo suvestinė pagal skrydį:'
 SELECT * FROM v_skrydzio_bagazas ORDER BY skrydzio_id;
 
-\echo 'Materializuotos lentelės turinys:'
-REFRESH MATERIALIZED VIEW mv_skrydziu_uzimtumas;
-SELECT * FROM mv_skrydziu_uzimtumas ORDER BY skrydzio_id;
+\echo 'Maršrutų statistikos materializuotos lentelės turinys:'
+REFRESH MATERIALIZED VIEW mv_marsrutu_statistika;
+SELECT * FROM mv_marsrutu_statistika ORDER BY marsruto_id;
 
 \echo 'Numatytosios reikšmės funkciniame teste (velavimas turi būti 0):'
 BEGIN;

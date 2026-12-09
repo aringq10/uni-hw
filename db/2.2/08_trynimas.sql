@@ -1,5 +1,5 @@
 -- Vaizdai ir materializuota lentelė priklauso nuo lentelių, todėl trinami pirmi.
-DROP MATERIALIZED VIEW IF EXISTS mv_skrydziu_uzimtumas;
+DROP MATERIALIZED VIEW IF EXISTS mv_marsrutu_statistika;
 DROP VIEW IF EXISTS v_skrydzio_bagazas;
 DROP VIEW IF EXISTS v_klientu_skrydziai;
 DROP VIEW IF EXISTS v_skrydziai;
