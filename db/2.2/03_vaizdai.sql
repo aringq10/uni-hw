@@ -17,7 +17,7 @@ FROM
     JOIN marsrutas  AS m ON m.id = s.marsruto_id
     JOIN lektuvas   AS l ON l.id = s.lektuvo_id
     LEFT JOIN bilietas AS b ON b.skrydzio_id = s.id
-GROUP BY 1;
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8;
 
 -- ----------------------------------------------------------------------------
 -- 2) Klientų ir jų bilietų (skrydžių) vaizdas.
@@ -53,7 +53,7 @@ FROM
     LEFT JOIN bagazas  AS bg
         ON bg.skrydzio_id = b.skrydzio_id
        AND bg.kliento_id = b.kliento_id
-GROUP BY 1;
+GROUP BY 1, 2;
 
 -- ----------------------------------------------------------------------------
 -- MATERIALIZUOTA VIRTUALIOJI LENTELĖ: skrydžių užimtumas.
@@ -72,4 +72,4 @@ FROM
     JOIN marsrutas     AS m ON m.id = s.marsruto_id
     JOIN lektuvas      AS l ON l.id = s.lektuvo_id
     LEFT JOIN bilietas AS b ON b.skrydzio_id = s.id
-GROUP BY 1;
+GROUP BY 1, 2, 3, 4, 5;
