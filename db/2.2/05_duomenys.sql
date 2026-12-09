@@ -1,11 +1,3 @@
--- ============================================================================
--- 2.2. TESTINIAI DUOMENYS
--- ============================================================================
--- Dėmesio: TRUNCATE išvalo tik šio darbo lenteles. Tai leidžia failą saugiai
--- vykdyti pakartotinai ir užtikrina, kad GENERATED IDENTITY reikšmės vėl
--- prasidėtų nuo 1 (žemiau esančios užklausos remiasi id = 1, 2, 3).
--- ============================================================================
-
 TRUNCATE TABLE bagazas, bilietas, skrydis, klientas, lektuvas, marsrutas
     RESTART IDENTITY CASCADE;
 

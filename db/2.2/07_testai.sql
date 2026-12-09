@@ -1,14 +1,3 @@
--- ============================================================================
--- 2.2. TESTAI: AR APRIBOJIMAI, INDEKSAI, VAIZDAI IR TRIGERIAI VEIKIA
--- ============================================================================
--- Vykdyti po 01-06 failų. Failas suderinamas su psql ON_ERROR_STOP=1:
--- neigiami testai gaudomi PL/pgSQL išimčių blokuose, todėl sėkmingai
--- suveikęs apribojimas spausdina NOTICE "OK", o ne nutraukia failo.
---
--- Jei kuris nors testas NEPAVYKSTA, DO blokas iškelia nekontroliuojamą
--- išimtį ir psql su ON_ERROR_STOP=1 sustoja. Tai sąmoninga.
--- ============================================================================
-
 \echo '--- 1. KATALOGO PATIKRINIMAI ---'
 
 \echo 'Dabartinė schema (turi būti asmeninė MIF schema, ne public):'

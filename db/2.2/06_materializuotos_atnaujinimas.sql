@@ -1,7 +1,3 @@
--- ============================================================================
--- 2.2. MATERIALIZUOTOS VIRTUALIOSIOS LENTELĖS DUOMENŲ ATNAUJINIMO SAKINYS
--- ============================================================================
-
 -- Pagrindinis atnaujinimo sakinys.
 REFRESH MATERIALIZED VIEW mv_skrydziu_uzimtumas;
 

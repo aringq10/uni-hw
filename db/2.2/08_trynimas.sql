@@ -1,9 +1,3 @@
--- ============================================================================
--- 2.2. VISŲ SUKURTŲ OBJEKTŲ IŠTRYNIMAS
--- ============================================================================
--- Vykdyti pasibaigus atsiskaitymui arba prieš pakartotinį 01-06 paleidimą.
--- ============================================================================
-
 -- Vaizdai ir materializuota lentelė priklauso nuo lentelių, todėl trinami pirmi.
 DROP MATERIALIZED VIEW IF EXISTS mv_skrydziu_uzimtumas;
 DROP VIEW IF EXISTS v_skrydzio_bagazas;
