@@ -1,0 +1,127 @@
+#include <stddef.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <getopt.h>
+#include <errno.h>
+#include <stdint.h>
+#include <ctype.h>
+
+extern char *optarg;
+extern int optind, opterr, optopt;
+
+typedef struct options {
+    bool verbose;
+    size_t s;
+    size_t E;
+    size_t b;
+    char *file;
+} options;
+
+void usage(char program[]) {
+    printf("Usage: %s [-hv] -s <num> -E <num> -b <num> -t <file>\n"
+           "Options:\n"
+           "  -h         Print this help message.\n"
+           "  -v         Optional verbose flag.\n"
+           "  -s <num>   Number of set index bits.\n"
+           "  -E <num>   Number of lines per set.\n"
+           "  -b <num>   Number of block offset bits.\n"
+           "  -t <file>  Trace file.\n", program);
+}
+
+void error(char program[], char message[]) {
+    fprintf(stderr, "%s: %s\n\n", program, message);
+    usage(program);
+    exit(EXIT_FAILURE);
+}
+
+bool parse_size(const char *s, size_t *out)
+{
+    if (!s || !*s)
+        return false;
+
+    if (isspace((unsigned char)*s) || *s == '-')
+        return false;
+
+    char *end;
+    errno = 0;
+    unsigned long long v = strtoull(s, &end, 10);
+
+    if (errno == ERANGE)
+        return false;
+    if (end == s || *end != '\0')
+        return false;
+    if (v > SIZE_MAX)
+        return false;
+
+    *out = (size_t)v;
+    return true;
+}
+
+options parse_options(int argc, char *argv[]) {
+    int opt;
+    bool verbose = false;
+    bool s_set = false, E_set = false, b_set = false;
+    size_t s, E, b;
+    char *file = nullptr;
+
+    while ((opt = getopt(argc, argv, "hvs:E:b:t:")) != -1) {
+        switch (opt) {
+            case 'h':
+                usage(argv[0]);
+                exit(EXIT_SUCCESS);
+            case 'v':
+                verbose = true;
+                break;
+            case 's':
+                s_set = true;
+                if (!parse_size(optarg, &s))
+                    error(argv[0], "invalid s value");
+                break;
+            case 'E':
+                E_set = true;
+                if (!parse_size(optarg, &E))
+                    error(argv[0], "invalid E value");
+                break;
+            case 'b':
+                b_set = true;
+                if (!parse_size(optarg, &b))
+                    error(argv[0], "invalid b value");
+                break;
+            case 't':
+                file = optarg;
+                break;
+            default:
+                printf("\n");
+                usage(argv[0]);
+                exit(EXIT_FAILURE);
+        }
+    }
+
+    if (!s_set || !E_set || !b_set || !file)
+        error(argv[0], "missing arguments");
+
+    return (options){
+        .verbose = verbose,
+        .s = s,
+        .E = E,
+        .b = b,
+        .file = file
+    };
+}
+
+int main(int argc, char *argv[])
+{
+    options opts = parse_options(argc, argv);
+
+    printf(
+        "verbose=%d;\n"
+        "s=%zu; E=%zu; b=%zu\n"
+        "file=%s\n",
+        opts.verbose,
+        opts.s, opts.E, opts.b,
+        opts.file
+    );
+
+    return 0;
+}
