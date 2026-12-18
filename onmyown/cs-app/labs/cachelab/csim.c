@@ -7,6 +7,9 @@
 #include <errno.h>
 #include <stdint.h>
 #include <ctype.h>
+#include <string.h>
+
+#define MAX_LINE 32
 
 extern char *optarg;
 
@@ -129,7 +132,40 @@ typedef struct cache {
     size_t b;
 } cache;
 
-void perform_cache_op(cache *cache, cache_stats *stats, size_t addr) {
+typedef enum cache_op_res { HIT, MISS, MISS_EVICT } cache_op_res;
+
+void mark_cache_op_res(cache_stats *stats, cache_op_res res) {
+    switch (res) {
+        case HIT:
+            stats->hits++;
+            break;
+        case MISS:
+            stats->misses++;
+            break;
+        case MISS_EVICT:
+            stats->misses++;
+            stats->evictions++;
+            break;
+    }
+}
+
+char *str_cache_op_res(cache_op_res res) {
+    switch (res) {
+        case HIT:
+            return " hit";
+            break;
+        case MISS:
+            return " miss";
+            break;
+        case MISS_EVICT:
+            return " miss eviction";
+            break;
+        default:
+            return nullptr;
+    }
+}
+
+cache_op_res perform_cache_op(cache *cache, unsigned long long addr) {
     size_t s_i = (addr >> cache->b) & ((1 << cache->s) - 1);
     size_t tag = addr >> (cache->b + cache->s);
     size_t E = cache->E;
@@ -151,11 +187,9 @@ void perform_cache_op(cache *cache, cache_stats *stats, size_t addr) {
             }
         }
         line->lru_i = 1;
-        stats->hits++;
-        return;
+        return HIT;
     }
 
-    stats->misses++;
     cache_line *target = nullptr;
 
     for (size_t i = 0; i < E; i++) {
@@ -174,10 +208,8 @@ void perform_cache_op(cache *cache, cache_stats *stats, size_t addr) {
         target->valid = true;
         target->tag = tag;
         target->lru_i = 1;
-        return;
+        return MISS;
     }
-
-    stats->evictions++;
 
     for (size_t i = 0; i < E; i++) {
         if (!target) {
@@ -195,12 +227,20 @@ void perform_cache_op(cache *cache, cache_stats *stats, size_t addr) {
     target->tag = tag;
     target->lru_i = 1;
 
-    return;
+    return MISS_EVICT;
 }
 
 int main(int argc, char *argv[])
 {
     options opts = parse_options(argc, argv);
+
+    FILE *stream;
+
+    stream = fopen(opts.file, "r");
+    if (stream == NULL) {
+        perror("fopen");
+        exit(EXIT_FAILURE);
+    }
 
     cache_stats stats = {};
     cache_line lines[1 << opts.s][opts.E] = {};
@@ -212,21 +252,65 @@ int main(int argc, char *argv[])
         .b = opts.b,
     };
 
-    // little test with s=2, E=1, b=2
-    perform_cache_op(&c, &stats, 0x0000000012345678); // miss
-    perform_cache_op(&c, &stats, 0x0000000012345678); // hit
-    perform_cache_op(&c, &stats, 0x0000000012345688); // eviction
+    char buf[MAX_LINE + 2];
+    int lineno = 0;
 
-    printf(
-        "verbose=%d;\n"
-        "s=%zu; E=%zu; b=%zu\n"
-        "file=%s\n"
-        "line count=%zu\n",
-        opts.verbose,
-        opts.s, opts.E, opts.b,
-        opts.file,
-        (1 << opts.s) * opts.E
-    );
+    while (fgets(buf, sizeof buf, stream)) {
+        lineno++;
+        size_t len = strcspn(buf, "\n");
+
+        if (buf[len] == '\0' && !feof(stream)) {
+            fprintf(stderr, "line %d: exceeds %d chars\n", lineno, MAX_LINE);
+            exit(EXIT_FAILURE);
+        }
+
+        char op;
+        unsigned long long addr;
+        char hexstr[17];
+        size_t size;
+
+        if (sscanf(buf, " %c %16[0-9a-fA-F],%zu\n", &op, hexstr, &size) == 3) {
+            switch (op) {
+                case 'L':
+                case 'S':
+                case 'M':
+                    addr = strtoull(hexstr, nullptr, 16);
+                    break;
+                case 'I':
+                    continue;
+                default:
+                    fprintf(stderr, "line %d: unrecognized cache operation %c\n", lineno, op);
+                    exit(EXIT_FAILURE);
+            }
+        } else {
+            fprintf(stderr, "line %d: incorrect format\n", lineno);
+            exit(EXIT_FAILURE);
+        }
+
+        cache_op_res res_1 = perform_cache_op(&c, addr);
+        mark_cache_op_res(&stats, res_1);
+        char *res_1_str = str_cache_op_res(res_1);
+        char *res_2_str = nullptr;
+
+        if (op == 'M') {
+            cache_op_res res_2 = perform_cache_op(&c, addr);
+            mark_cache_op_res(&stats, res_2);
+            res_2_str = str_cache_op_res(res_2);
+        }
+
+        if (opts.verbose) {
+            printf(
+                "%c %llx,%zu%s%s\n",
+                op,
+                addr,
+                size,
+                res_1_str,
+                res_2_str ? res_2_str : ""
+            );
+        }
+    }
+
+    fclose(stream);
 
     printSummary(stats.hits, stats.misses, stats.evictions);
 
