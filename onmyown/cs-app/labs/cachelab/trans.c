@@ -31,7 +31,7 @@ void transpose_submit(int M, int N, int A[N][M], int B[M][N])
     if (M == 32 && N == 32) {
         return transpose_1(M, N, A, B); // 288 misses
     } else if (M == 64 && N == 64) {
-        return transpose_2(M, N, A, B); // 1700 misses
+        return transpose_2(M, N, A, B); // 1428 misses
     } else if (M == 61 && N == 67) {
         return transpose_3(M, N, A, B); // 1994 misses
     }
@@ -71,19 +71,39 @@ char transpose_2_desc[] = "blocking, 4x4 with 4 local vars";
 void transpose_2(int M, int N, int A[N][M], int B[M][N])
 {
     int i, j, ii;
+    int i1, i2, i3, i4;
+    bool up = true;
 
-    for (i = 0; i < N; i += 4) {
+    for (i = 0; i < N; i += 8) {
         for (j = 0; j < M; j += 4) {
-            for (ii = i; ii < i + 4; ii++) {
-                int i1 = A[ii][j];
-                int i2 = A[ii][j + 1];
-                int i3 = A[ii][j + 2];
-                int i4 = A[ii][j + 3];
+            if (up) {
+                for (ii = i; ii < i + 8; ii++) {
+                    i1 = A[ii][j];
+                    i2 = A[ii][j + 1];
+                    i3 = A[ii][j + 2];
+                    i4 = A[ii][j + 3];
 
-                B[j][ii] = i1;
-                B[j + 1][ii] = i2;
-                B[j + 2][ii] = i3;
-                B[j + 3][ii] = i4;
+                    B[j][ii] = i1;
+                    B[j + 1][ii] = i2;
+                    B[j + 2][ii] = i3;
+                    B[j + 3][ii] = i4;
+                }
+
+                up = false;
+            } else {
+                for (ii = i + 7; ii >= i; ii--) {
+                    i1 = A[ii][j];
+                    i2 = A[ii][j + 1];
+                    i3 = A[ii][j + 2];
+                    i4 = A[ii][j + 3];
+
+                    B[j][ii] = i1;
+                    B[j + 1][ii] = i2;
+                    B[j + 2][ii] = i3;
+                    B[j + 3][ii] = i4;
+                }
+
+                up = true;
             }
         }
     }
