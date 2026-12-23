@@ -1,0 +1,859 @@
+/* ============================================================================
+ * 2.3. ORO LINIJŲ SKRYDŽIŲ IR BILIETŲ VALDYMO PROGRAMA
+ *
+ * Kalba: C23 (gcc 14.2), įterptasis SQL (PostgreSQL ECPG / statinis SQL).
+ * Duomenų bazė: PostgreSQL 17.2 (schema sukurta pagal 2.1 ER modelį ir 2.2 SQL).
+ *
+ * Visi vartotojo įvedami duomenys perduodami į SQL tik per prijungiamojo kintamojo
+ * (host variable) raišką ":h_...", t. y. kaip parametrus. Programoje nėra nei vieno
+ * dinaminio SQL sakinio (EXECUTE IMMEDIATE / PREPARE iš vartotojo teksto) ir nėra
+ * vartotojo teksto jungimo prie SQL eilutės – tai apsaugo nuo SQL injekcijų.
+ *
+ * Kompiliavimas (žr. Makefile ir README.md):
+ *     ecpg skrydziai.pgc
+ *     gcc -std=c23 -Wall -Wextra -o skrydziai skrydziai.c -lecpg
+ * ============================================================================ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <termios.h>
+#include <unistd.h>
+
+EXEC SQL INCLUDE sqlca;
+
+/* ECPG: numatytuosiuose nustatymuose AUTOCOMMIT = OFF, todėl visi sakiniai
+ * tarp COMMIT / ROLLBACK vykdomi vienoje realioje transakcijoje.
+ * Klaidas ir "NOT FOUND" apdorojame patys per sqlca (žr. sql_klaida). */
+EXEC SQL WHENEVER SQLERROR CONTINUE;
+EXEC SQL WHENEVER SQLWARNING CONTINUE;
+EXEC SQL WHENEVER NOT FOUND CONTINUE;
+
+EXEC SQL BEGIN DECLARE SECTION;
+    char h_target[256];
+    char h_user[128];
+    char h_password[128];
+    char h_isvykimo_vieta[101];   /* marsrutas.isvykimo_vieta varchar(100) */
+    char h_atvykimo_vieta[101];   /* marsrutas.atvykimo_vieta varchar(100) */
+    char h_el_pastas[256];        /* klientas.el_pastas varchar(255) */
+    char h_marsrutas_tekstas[220];/* 'Vilnius -> Londonas' (100 + 4 + 100) */
+    char h_svoris[32];            /* bagazas.svoris kaip tekstas, cast į numeric */
+    char h_isvykimo_data[64];     /* timestamp kaip tekstas, cast į timestamp */
+    char h_atvykimo_data[64];
+    char h_bagazo_svoris[32];     /* agreguotas numeric, cast į text */
+    char h_bagazo_talpa[32];      /* lektuvas.bagazo_talpa, cast į text */
+    char h_id[32];
+    char h_skrydzio_id[32];
+    char h_kliento_id[32];
+    char h_lektuvo_id[32];
+    char h_marsruto_id[32];
+    char h_vieta[32];
+    char h_velavimas[32];
+    char h_vietu_skaicius[32];
+    char h_laisvu_vietu[32];
+EXEC SQL END DECLARE SECTION;
+
+/* Eilučių skaičiai iš sqlca.sqlerrd[2] (ne SQL prijungiamieji kintamieji). */
+static long bilietu_kiekis;
+static long bagazo_kiekis;
+
+/* ============================================================================
+ * Pagalbinės įvesties / išvesties ir klaidų apdorojimo funkcijos
+ * ============================================================================ */
+
+static void spausdinti_sql_klaida(const char *kontekstas)
+{
+    fprintf(stderr, "\n[SQL klaida: %s] SQLSTATE=%.5s SQLCODE=%ld: %.*s\n",
+            kontekstas, sqlca.sqlstate, sqlca.sqlcode,
+            sqlca.sqlerrm.sqlerrml, sqlca.sqlerrm.sqlerrmc);
+}
+
+/* Grąžina 1, jei paskutinis SQL sakinys baigėsi klaida (sqlcode < 0). */
+static int sql_klaida(const char *kontekstas)
+{
+    if (sqlca.sqlcode < 0) {
+        spausdinti_sql_klaida(kontekstas);
+        return 1;
+    }
+    return 0;
+}
+
+static void atsukti_transakcija(void)
+{
+    EXEC SQL ROLLBACK;
+}
+
+static void patvirtinti_transakcija(void)
+{
+    EXEC SQL COMMIT;
+}
+
+static void nupjauti_tarpus(char *s)
+{
+    size_t pradzia = 0;
+    size_t pabaiga;
+
+    while (s[pradzia] != '\0' && isspace((unsigned char)s[pradzia]))
+        pradzia++;
+    if (pradzia > 0)
+        memmove(s, s + pradzia, strlen(s + pradzia) + 1);
+
+    pabaiga = strlen(s);
+    while (pabaiga > 0 && isspace((unsigned char)s[pabaiga - 1]))
+        s[--pabaiga] = '\0';
+}
+
+static int skaityti_eilute(const char *uzklausa, char *buf, size_t talpa)
+{
+    size_t ilgis;
+
+    printf("%s", uzklausa);
+    fflush(stdout);
+    if (fgets(buf, (int)talpa, stdin) == NULL)
+        return 0;
+
+    ilgis = strlen(buf);
+    if (ilgis > 0 && buf[ilgis - 1] == '\n')
+        buf[ilgis - 1] = '\0';
+    else if (ilgis == talpa - 1) {
+        int c;
+        while ((c = getchar()) != '\n' && c != EOF) { }
+    }
+    nupjauti_tarpus(buf);
+    return 1;
+}
+
+/* Slaptažodžio įvestis be eko (POSIX termios); jei įvestis nėra terminalas,
+ * pvz., nukreipta iš failo, tiesiog skaitoma eilutė kaip įprasta. */
+static int skaityti_slaptazodi(const char *uzklausa, char *buf, size_t talpa)
+{
+    struct termios sena, nauja;
+    int isjungtas_echo = 0;
+    int sekmingai;
+    size_t ilgis;
+
+    if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &sena) == 0) {
+        nauja = sena;
+        nauja.c_lflag &= (tcflag_t)~ECHO;
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &nauja) == 0)
+            isjungtas_echo = 1;
+    }
+
+    printf("%s", uzklausa);
+    fflush(stdout);
+    sekmingai = (fgets(buf, (int)talpa, stdin) != NULL);
+    if (isjungtas_echo) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &sena);
+        printf("\n");
+    }
+    if (!sekmingai)
+        return 0;
+
+    ilgis = strlen(buf);
+    if (ilgis > 0 && buf[ilgis - 1] == '\n')
+        buf[ilgis - 1] = '\0';
+    else if (ilgis == talpa - 1) {
+        int c;
+        while ((c = getchar()) != '\n' && c != EOF) { }
+    }
+    return 1;
+}
+
+static int tikri_simboliai(const char *s, const char *papildomi)
+{
+    if (s == NULL || s[0] == '\0')
+        return 0;
+    for (; *s != '\0'; s++) {
+        if (!isalnum((unsigned char)*s)
+            && strchr(papildomi, *s) == NULL)
+            return 0;
+    }
+    return 1;
+}
+
+/* ============================================================================
+ * Prisijungimas prie duomenų bazės
+ * Pagrindiniai parametrai: PGHOST (pagal nutylėjimą pgsql2.mif),
+ * PGPORT (5432), PGDATABASE (studentu), PGUSER, PGPASSWORD.
+ * ============================================================================ */
+
+static int prisijungti(void)
+{
+    const char *host = getenv("PGHOST");
+    const char *port = getenv("PGPORT");
+    const char *db   = getenv("PGDATABASE");
+    const char *vartotojas = getenv("PGUSER");
+    const char *slaptazodis = getenv("PGPASSWORD");
+
+    if (host == NULL || host[0] == '\0') host = "pgsql2.mif";
+    if (port == NULL || port[0] == '\0') port = "5432";
+    if (db   == NULL || db[0]   == '\0') db   = "studentu";
+
+    if (!tikri_simboliai(host, ".-_") || !tikri_simboliai(port, "")
+        || !tikri_simboliai(db, "._-")) {
+        fprintf(stderr, "Klaida: netinkami PGHOST / PGPORT / PGDATABASE simboliai.\n");
+        return 0;
+    }
+    snprintf(h_target, sizeof h_target, "%s@%s:%s", db, host, port);
+
+    if (vartotojas != NULL && vartotojas[0] != '\0')
+        snprintf(h_user, sizeof h_user, "%s", vartotojas);
+    else if (!skaityti_eilute("Duomenų bazės vartotojas: ", h_user, sizeof h_user)
+             || h_user[0] == '\0')
+        return 0;
+
+    if (slaptazodis != NULL && slaptazodis[0] != '\0')
+        snprintf(h_password, sizeof h_password, "%s", slaptazodis);
+    else if (!skaityti_slaptazodi("Slaptažodis: ", h_password, sizeof h_password))
+        return 0;
+
+    EXEC SQL CONNECT TO :h_target USER :h_user USING :h_password;
+    if (sql_klaida("prisijungimas prie DB")) {
+        fprintf(stderr, "Nepavyko prisijungti prie %s.\n", h_target);
+        return 0;
+    }
+    return 1;
+}
+
+/* ============================================================================
+ * Pagalbiniai sąrašai: prieš įvedant tapatumo požymį (ID) visada išvedami
+ * visi jau esami ID kartu su prasminiais atributais (vienas iš reikalavimų).
+ * ============================================================================ */
+
+static int rodyti_marsrutus(void)
+{
+    int kiekis = 0;
+
+    printf("\n--- Esami maršrutai (id: išvykimo vieta -> atvykimo vieta) ---\n");
+    EXEC SQL DECLARE kur_marsrutai CURSOR FOR
+        SELECT id, isvykimo_vieta, atvykimo_vieta
+          FROM marsrutas
+         ORDER BY id;
+    EXEC SQL OPEN kur_marsrutai;
+    if (sql_klaida("maršrutų sąrašo atvėrimas")) {
+        atsukti_transakcija();
+        return 0;
+    }
+    for (;;) {
+        EXEC SQL FETCH NEXT FROM kur_marsrutai
+          INTO :h_id, :h_isvykimo_vieta, :h_atvykimo_vieta;
+        if (sql_klaida("maršrutų sąrašo skaitymas")) {
+            EXEC SQL CLOSE kur_marsrutai;
+            atsukti_transakcija();
+            return 0;
+        }
+        if (sqlca.sqlcode == ECPG_NOT_FOUND)
+            break;
+        printf("  id=%s : %s -> %s\n", h_id, h_isvykimo_vieta, h_atvykimo_vieta);
+        kiekis++;
+    }
+    EXEC SQL CLOSE kur_marsrutai;
+    patvirtinti_transakcija();
+    if (kiekis == 0)
+        printf("  (maršrutų nėra)\n");
+    return 1;
+}
+
+static int rodyti_lektuvus(void)
+{
+    int kiekis = 0;
+
+    printf("\n--- Esami orlaiviai (id: vietų skaičius, bagažo talpa kg) ---\n");
+    EXEC SQL DECLARE kur_lektuvai CURSOR FOR
+        SELECT id, vietu_skaicius, bagazo_talpa::text
+          FROM lektuvas
+         ORDER BY id;
+    EXEC SQL OPEN kur_lektuvai;
+    if (sql_klaida("orlaivių sąrašo atvėrimas")) {
+        atsukti_transakcija();
+        return 0;
+    }
+    for (;;) {
+        EXEC SQL FETCH NEXT FROM kur_lektuvai
+          INTO :h_id, :h_vietu_skaicius, :h_bagazo_talpa;
+        if (sql_klaida("orlaivių sąrašo skaitymas")) {
+            EXEC SQL CLOSE kur_lektuvai;
+            atsukti_transakcija();
+            return 0;
+        }
+        if (sqlca.sqlcode == ECPG_NOT_FOUND)
+            break;
+        printf("  id=%s : %s vietų, bagažo talpa %s kg\n",
+               h_id, h_vietu_skaicius, h_bagazo_talpa);
+        kiekis++;
+    }
+    EXEC SQL CLOSE kur_lektuvai;
+    patvirtinti_transakcija();
+    if (kiekis == 0)
+        printf("  (orlaivių nėra)\n");
+    return 1;
+}
+
+static int rodyti_klientus(void)
+{
+    int kiekis = 0;
+
+    printf("\n--- Esami klientai (id: el. paštas) ---\n");
+    EXEC SQL DECLARE kur_klientai CURSOR FOR
+        SELECT id, el_pastas
+          FROM klientas
+         ORDER BY id;
+    EXEC SQL OPEN kur_klientai;
+    if (sql_klaida("klientų sąrašo atvėrimas")) {
+        atsukti_transakcija();
+        return 0;
+    }
+    for (;;) {
+        EXEC SQL FETCH NEXT FROM kur_klientai INTO :h_id, :h_el_pastas;
+        if (sql_klaida("klientų sąrašo skaitymas")) {
+            EXEC SQL CLOSE kur_klientai;
+            atsukti_transakcija();
+            return 0;
+        }
+        if (sqlca.sqlcode == ECPG_NOT_FOUND)
+            break;
+        printf("  id=%s : %s\n", h_id, h_el_pastas);
+        kiekis++;
+    }
+    EXEC SQL CLOSE kur_klientai;
+    patvirtinti_transakcija();
+    if (kiekis == 0)
+        printf("  (klientų nėra)\n");
+    return 1;
+}
+
+/* Visi skrydžiai su maršrutu, laikais, vėlavimu ir laisvų vietų skaičiumi.
+ * Užklausa jungia 4 tarpusavyje susijusias lenteles. */
+static int rodyti_skrydzius(void)
+{
+    int kiekis = 0;
+
+    printf("\n--- Esami skrydžiai (id: maršrutas, laikai, laisvos vietos) ---\n");
+    EXEC SQL DECLARE kur_visi_skrydziai CURSOR FOR
+        SELECT s.id, m.isvykimo_vieta, m.atvykimo_vieta,
+               s.isvykimo_data::text, s.atvykimo_data::text, s.velavimas,
+               l.vietu_skaicius - COUNT(b.kliento_id)
+          FROM skrydis AS s
+          JOIN marsrutas AS m ON m.id = s.marsruto_id
+          JOIN lektuvas  AS l ON l.id = s.lektuvo_id
+          LEFT JOIN bilietas AS b ON b.skrydzio_id = s.id
+         GROUP BY s.id, m.isvykimo_vieta, m.atvykimo_vieta,
+                  s.isvykimo_data, s.atvykimo_data, s.velavimas, l.vietu_skaicius
+         ORDER BY s.id;
+    EXEC SQL OPEN kur_visi_skrydziai;
+    if (sql_klaida("skrydžių sąrašo atvėrimas")) {
+        atsukti_transakcija();
+        return 0;
+    }
+    for (;;) {
+        EXEC SQL FETCH NEXT FROM kur_visi_skrydziai
+          INTO :h_id, :h_isvykimo_vieta, :h_atvykimo_vieta,
+               :h_isvykimo_data, :h_atvykimo_data,
+               :h_velavimas, :h_laisvu_vietu;
+        if (sql_klaida("skrydžių sąrašo skaitymas")) {
+            EXEC SQL CLOSE kur_visi_skrydziai;
+            atsukti_transakcija();
+            return 0;
+        }
+        if (sqlca.sqlcode == ECPG_NOT_FOUND)
+            break;
+        printf("  id=%s : %s -> %s, %s .. %s, vėlavimas %s min., laisvų vietų %s\n",
+               h_id, h_isvykimo_vieta, h_atvykimo_vieta,
+               h_isvykimo_data, h_atvykimo_data, h_velavimas, h_laisvu_vietu);
+        kiekis++;
+    }
+    EXEC SQL CLOSE kur_visi_skrydziai;
+    patvirtinti_transakcija();
+    if (kiekis == 0)
+        printf("  (skrydžių nėra)\n");
+    return 1;
+}
+
+/* Visi parduoti bilietai su kliento el. paštu ir maršrutu. */
+static int rodyti_biletus(void)
+{
+    int kiekis = 0;
+
+    printf("\n--- Esami bilietai (skrydzio_id, kliento_id: vieta, kelionė) ---\n");
+    EXEC SQL DECLARE kur_visi_biletai CURSOR FOR
+        SELECT b.skrydzio_id, b.kliento_id, k.el_pastas, b.vieta,
+               m.isvykimo_vieta || ' -> ' || m.atvykimo_vieta,
+               s.isvykimo_data::text
+          FROM bilietas AS b
+          JOIN klientas AS k ON k.id = b.kliento_id
+          JOIN skrydis  AS s ON s.id = b.skrydzio_id
+          JOIN marsrutas AS m ON m.id = s.marsruto_id
+         ORDER BY b.skrydzio_id, b.kliento_id;
+    EXEC SQL OPEN kur_visi_biletai;
+    if (sql_klaida("bilietų sąrašo atvėrimas")) {
+        atsukti_transakcija();
+        return 0;
+    }
+    for (;;) {
+        EXEC SQL FETCH NEXT FROM kur_visi_biletai
+          INTO :h_skrydzio_id, :h_kliento_id, :h_el_pastas, :h_vieta,
+               :h_marsrutas_tekstas, :h_isvykimo_data;
+        if (sql_klaida("bilietų sąrašo skaitymas")) {
+            EXEC SQL CLOSE kur_visi_biletai;
+            atsukti_transakcija();
+            return 0;
+        }
+        if (sqlca.sqlcode == ECPG_NOT_FOUND)
+            break;
+        printf("  skrydzio_id=%s, kliento_id=%s (%s): vieta %s, %s, %s\n",
+               h_skrydzio_id, h_kliento_id, h_el_pastas,
+               h_vieta, h_marsrutas_tekstas, h_isvykimo_data);
+        kiekis++;
+    }
+    EXEC SQL CLOSE kur_visi_biletai;
+    patvirtinti_transakcija();
+    if (kiekis == 0)
+        printf("  (bilietų nėra)\n");
+    return 1;
+}
+
+/* ============================================================================
+ * DALYKINĖS FUNKCIJOS (vartotojo pasirinkimai)
+ * ============================================================================ */
+
+/* 1. DUOMENŲ PAIEŠKA: rasti skrydžius su laisvomis vietomis pasirinktu maršrutu.
+ *    Jungia 4 susijusias lenteles: skrydis, marsrutas, lektuvas, bilietas. */
+static void ieskoti_laisvu_skrydziu(void)
+{
+    int kiekis = 0;
+
+    if (!skaityti_eilute("Išvykimo vieta: ", h_isvykimo_vieta, sizeof h_isvykimo_vieta))
+        return;
+    if (!skaityti_eilute("Atvykimo vieta: ", h_atvykimo_vieta, sizeof h_atvykimo_vieta))
+        return;
+
+    printf("\n--- Skrydžiai %s -> %s su laisvomis vietomis ---\n",
+           h_isvykimo_vieta, h_atvykimo_vieta);
+    EXEC SQL DECLARE kur_laisvi_skrydziai CURSOR FOR
+        SELECT s.id, m.isvykimo_vieta, m.atvykimo_vieta,
+               s.isvykimo_data::text, s.atvykimo_data::text, s.velavimas,
+               l.vietu_skaicius - COUNT(b.kliento_id) AS laisvu_vietu
+          FROM skrydis AS s
+          JOIN marsrutas AS m ON m.id = s.marsruto_id
+          JOIN lektuvas  AS l ON l.id = s.lektuvo_id
+          LEFT JOIN bilietas AS b ON b.skrydzio_id = s.id
+         WHERE m.isvykimo_vieta = :h_isvykimo_vieta
+           AND m.atvykimo_vieta = :h_atvykimo_vieta
+         GROUP BY s.id, m.isvykimo_vieta, m.atvykimo_vieta,
+                  s.isvykimo_data, s.atvykimo_data, s.velavimas, l.vietu_skaicius
+        HAVING l.vietu_skaicius - COUNT(b.kliento_id) > 0
+         ORDER BY s.isvykimo_data;
+    EXEC SQL OPEN kur_laisvi_skrydziai;
+    if (sql_klaida("laisvų skrydžių paieška")) {
+        atsukti_transakcija();
+        return;
+    }
+    for (;;) {
+        EXEC SQL FETCH NEXT FROM kur_laisvi_skrydziai
+          INTO :h_id, :h_isvykimo_vieta, :h_atvykimo_vieta,
+               :h_isvykimo_data, :h_atvykimo_data,
+               :h_velavimas, :h_laisvu_vietu;
+        if (sql_klaida("laisvų skrydžių skaitymas")) {
+            EXEC SQL CLOSE kur_laisvi_skrydziai;
+            atsukti_transakcija();
+            return;
+        }
+        if (sqlca.sqlcode == ECPG_NOT_FOUND)
+            break;
+        printf("  skrydis id=%s: %s -> %s, %s .. %s, vėlavimas %s min., laisvų vietų %s\n",
+               h_id, h_isvykimo_vieta, h_atvykimo_vieta,
+               h_isvykimo_data, h_atvykimo_data, h_velavimas, h_laisvu_vietu);
+        kiekis++;
+    }
+    EXEC SQL CLOSE kur_laisvi_skrydziai;
+    patvirtinti_transakcija();
+    if (kiekis == 0)
+        printf("  Pagal šį maršrutą laisvų skrydžių nerasta.\n");
+}
+
+/* 2. DUOMENŲ PAIEŠKA: kliento kelionių suvestinė (bilietai, vietos, bagažas).
+ *    Jungia 5 susijusias lenteles: klientas, bilietas, skrydis, marsrutas, bagazas. */
+static void rodyti_kliento_keliones(void)
+{
+    int kiekis = 0;
+
+    if (!skaityti_eilute("Kliento el. paštas: ", h_el_pastas, sizeof h_el_pastas))
+        return;
+
+    printf("\n--- Kliento %s bilietai ir bagažas ---\n", h_el_pastas);
+    EXEC SQL DECLARE kur_kliento_keliones CURSOR FOR
+        SELECT s.id, m.isvykimo_vieta, m.atvykimo_vieta,
+               s.isvykimo_data::text, s.atvykimo_data::text,
+               b.vieta, COALESCE(SUM(bg.svoris), 0)::text
+          FROM klientas AS k
+          JOIN bilietas AS b ON b.kliento_id = k.id
+          JOIN skrydis  AS s ON s.id = b.skrydzio_id
+          JOIN marsrutas AS m ON m.id = s.marsruto_id
+          LEFT JOIN bagazas AS bg
+                 ON bg.skrydzio_id = b.skrydzio_id
+                AND bg.kliento_id = b.kliento_id
+         WHERE k.el_pastas = :h_el_pastas
+         GROUP BY k.id, s.id, m.isvykimo_vieta, m.atvykimo_vieta,
+                  s.isvykimo_data, s.atvykimo_data, b.vieta
+         ORDER BY s.isvykimo_data;
+    EXEC SQL OPEN kur_kliento_keliones;
+    if (sql_klaida("kliento kelionių paieška")) {
+        atsukti_transakcija();
+        return;
+    }
+    for (;;) {
+        EXEC SQL FETCH NEXT FROM kur_kliento_keliones
+          INTO :h_skrydzio_id, :h_isvykimo_vieta, :h_atvykimo_vieta,
+               :h_isvykimo_data, :h_atvykimo_data,
+               :h_vieta, :h_bagazo_svoris;
+        if (sql_klaida("kliento kelionių skaitymas")) {
+            EXEC SQL CLOSE kur_kliento_keliones;
+            atsukti_transakcija();
+            return;
+        }
+        if (sqlca.sqlcode == ECPG_NOT_FOUND)
+            break;
+        printf("  skrydis id=%s: %s -> %s, %s .. %s, vieta %s, bagažas %s kg\n",
+               h_skrydzio_id, h_isvykimo_vieta, h_atvykimo_vieta,
+               h_isvykimo_data, h_atvykimo_data, h_vieta, h_bagazo_svoris);
+        kiekis++;
+    }
+    EXEC SQL CLOSE kur_kliento_keliones;
+    patvirtinti_transakcija();
+    if (kiekis == 0)
+        printf("  Šis klientas neturi bilietų (arba el. paštas nerastas).\n");
+}
+
+/* 3. DUOMENŲ ĮVEDIMAS: užregistruoti naują klientą.
+ *    Tapatumo požymis (id) generuojamas automatiškai, todėl jo įvesti nereikia. */
+static void uzregistruoti_klienta(void)
+{
+    if (!skaityti_eilute("Naujo kliento el. paštas: ", h_el_pastas, sizeof h_el_pastas))
+        return;
+
+    EXEC SQL INSERT INTO klientas (el_pastas)
+         VALUES (:h_el_pastas)
+         RETURNING id INTO :h_kliento_id;
+    if (sql_klaida("kliento registracija")) {
+        atsukti_transakcija();
+        return;
+    }
+    patvirtinti_transakcija();
+    printf("Klientas užregistruotas: id=%s, el. paštas %s\n",
+           h_kliento_id, h_el_pastas);
+}
+
+/* 4. DUOMENŲ ĮVEDIMAS: suplanuoti naują skrydį.
+ *    Prieš įvedant lektuvo_id ir marsruto_id išvedami visi esami orlaivių ir
+ *    maršrutų ID kartu su prasminiais atributais. */
+static void suplanuoti_skrydi(void)
+{
+    if (!rodyti_marsrutus() || !rodyti_lektuvus())
+        return;
+
+    if (!skaityti_eilute("Maršruto id: ", h_marsruto_id, sizeof h_marsruto_id)
+        || !skaityti_eilute("Orlaivio id: ", h_lektuvo_id, sizeof h_lektuvo_id)
+        || !skaityti_eilute("Išvykimo data ir laikas (YYYY-MM-DD HH:MM): ",
+                            h_isvykimo_data, sizeof h_isvykimo_data)
+        || !skaityti_eilute("Atvykimo data ir laikas (YYYY-MM-DD HH:MM): ",
+                            h_atvykimo_data, sizeof h_atvykimo_data))
+        return;
+
+    EXEC SQL INSERT INTO skrydis
+        (lektuvo_id, marsruto_id, isvykimo_data, atvykimo_data)
+         VALUES (:h_lektuvo_id, :h_marsruto_id,
+                 CAST(:h_isvykimo_data AS timestamp),
+                 CAST(:h_atvykimo_data AS timestamp))
+         RETURNING id INTO :h_id;
+    if (sql_klaida("skrydžio planavimas")) {
+        atsukti_transakcija();
+        return;
+    }
+    patvirtinti_transakcija();
+    printf("Naujas skrydis užregistruotas: id=%s (vėlavimas pagal nutylėjimą 0 min.).\n",
+           h_id);
+}
+
+/* 5. DUOMENŲ ĮVEDIMAS (REALI TRANSAKCIJA su 2 modifikavimo sakiniais):
+ *    parduoti bilietą ir iš karto užregistruoti keleivio registruotą bagažą.
+ *    Prieš įvedant skrydzio_id ir kliento_id išvedami visi esami ID su
+ *    prasminiais atributais. */
+static void parduoti_bileta_su_bagazu(void)
+{
+    char atsakymas[8];
+
+    if (!rodyti_skrydzius() || !rodyti_klientus())
+        return;
+
+    if (!skaityti_eilute("Skrydžio id: ", h_skrydzio_id, sizeof h_skrydzio_id)
+        || !skaityti_eilute("Kliento id: ", h_kliento_id, sizeof h_kliento_id)
+        || !skaityti_eilute("Vietos numeris: ", h_vieta, sizeof h_vieta)
+        || !skaityti_eilute("Registruoto bagažo svoris (kg, 0.01-50): ",
+                            h_svoris, sizeof h_svoris))
+        return;
+
+    printf("Ar tikrai parduoti bilietą ir užregistruoti %s kg bagažą? (t/n): ",
+           h_svoris);
+    fflush(stdout);
+    if (!skaityti_eilute("", atsakymas, sizeof atsakymas)
+        || (atsakymas[0] != 't' && atsakymas[0] != 'T')) {
+        printf("Operacija atšaukta.\n");
+        atsukti_transakcija();
+        return;
+    }
+
+    /* Abu sakiniai vykdomi vienoje transakcijoje: jei antrasis nesiseka
+     * (pvz., bagažo svoris viršija orlaivio talpą), pirmasis atsukamas. */
+    EXEC SQL INSERT INTO bilietas (skrydzio_id, kliento_id, vieta)
+         VALUES (:h_skrydzio_id, :h_kliento_id, :h_vieta);
+    if (sql_klaida("bilieto pardavimas")) {
+        atsukti_transakcija();
+        return;
+    }
+
+    EXEC SQL INSERT INTO bagazas (skrydzio_id, kliento_id, tipas, svoris)
+         VALUES (:h_skrydzio_id, :h_kliento_id, 'registruotas',
+                 CAST(:h_svoris AS numeric(6,2)));
+    if (sql_klaida("bagažo registracija")) {
+        atsukti_transakcija();
+        printf("Transakcija atsukta: bilietas taip pat neįrašytas.\n");
+        return;
+    }
+
+    patvirtinti_transakcija();
+    printf("Bilietas (skrydis %s, klientas %s, vieta %s) ir %s kg registruotas "
+           "bagažas įrašyti viena transakcija.\n",
+           h_skrydzio_id, h_kliento_id, h_vieta, h_svoris);
+}
+
+/* 6. DUOMENŲ ATNAUJINIMAS: perkelti keleivį į kitą vietą.
+ *    Prieš įvedant ID išvedami visi esami bilietai su prasminiais duomenimis. */
+static void perkelti_keleivi(void)
+{
+    if (!rodyti_biletus())
+        return;
+
+    if (!skaityti_eilute("Skrydžio id: ", h_skrydzio_id, sizeof h_skrydzio_id)
+        || !skaityti_eilute("Kliento id: ", h_kliento_id, sizeof h_kliento_id)
+        || !skaityti_eilute("Naujas vietos numeris: ", h_vieta, sizeof h_vieta))
+        return;
+
+    EXEC SQL UPDATE bilietas
+           SET vieta = :h_vieta
+         WHERE skrydzio_id = :h_skrydzio_id
+           AND kliento_id = :h_kliento_id;
+    if (sql_klaida("vietos keitimas")) {
+        atsukti_transakcija();
+        return;
+    }
+    if (sqlca.sqlerrd[2] == 0) {
+        printf("Bilietas skrydžiui %s ir klientui %s nerastas.\n",
+               h_skrydzio_id, h_kliento_id);
+        atsukti_transakcija();
+        return;
+    }
+    patvirtinti_transakcija();
+    printf("Keleivio vieta pakeista į %s.\n", h_vieta);
+}
+
+/* 7. DUOMENŲ ATNAUJINIMAS: užregistruoti skrydžio vėlavimą (minutėmis). */
+static void uzregistruoti_velavima(void)
+{
+    if (!rodyti_skrydzius())
+        return;
+
+    if (!skaityti_eilute("Skrydžio id: ", h_skrydzio_id, sizeof h_skrydzio_id)
+        || !skaityti_eilute("Vėlavimas (min., >= 0): ", h_velavimas, sizeof h_velavimas))
+        return;
+
+    EXEC SQL UPDATE skrydis
+           SET velavimas = :h_velavimas
+         WHERE id = :h_skrydzio_id;
+    if (sql_klaida("vėlavimo atnaujinimas")) {
+        atsukti_transakcija();
+        return;
+    }
+    if (sqlca.sqlerrd[2] == 0) {
+        printf("Skrydis su id=%s nerastas.\n", h_skrydzio_id);
+        atsukti_transakcija();
+        return;
+    }
+    patvirtinti_transakcija();
+    printf("Skrydžio %s vėlavimas užregistruotas: %s min.\n",
+           h_skrydzio_id, h_velavimas);
+}
+
+/* 8. DUOMENŲ TRYNIMAS: atšaukti (grąžinti) vieno keleivio bilietą.
+ *    Susiję bagažo įrašai šalinami automatiškai (ON DELETE CASCADE). */
+static void atsaukti_bileta(void)
+{
+    char atsakymas[8];
+
+    if (!rodyti_biletus())
+        return;
+
+    if (!skaityti_eilute("Skrydžio id: ", h_skrydzio_id, sizeof h_skrydzio_id)
+        || !skaityti_eilute("Kliento id: ", h_kliento_id, sizeof h_kliento_id))
+        return;
+
+    printf("Ar tikrai atšaukti bilietą (skrydis %s, klientas %s)? (t/n): ",
+           h_skrydzio_id, h_kliento_id);
+    fflush(stdout);
+    if (!skaityti_eilute("", atsakymas, sizeof atsakymas)
+        || (atsakymas[0] != 't' && atsakymas[0] != 'T')) {
+        printf("Operacija atšaukta.\n");
+        return;
+    }
+
+    EXEC SQL DELETE FROM bilietas
+         WHERE skrydzio_id = :h_skrydzio_id
+           AND kliento_id = :h_kliento_id;
+    if (sql_klaida("bilieto atšaukimas")) {
+        atsukti_transakcija();
+        return;
+    }
+    if (sqlca.sqlerrd[2] == 0) {
+        printf("Toks bilietas nerastas.\n");
+        atsukti_transakcija();
+        return;
+    }
+    patvirtinti_transakcija();
+    printf("Bilietas atšauktas; susijęs bagažas pašalintas automatiškai (CASCADE).\n");
+}
+
+/* 9. DUOMENŲ TRYNIMAS (REALI TRANSAKCIJA su 3 modifikavimo sakiniais):
+ *    atšaukti visą skrydį ir grąžinti visus į jį parduotus bilietus. */
+static void atsaukti_skrydi(void)
+{
+    char atsakymas[8];
+
+    if (!rodyti_skrydzius())
+        return;
+
+    if (!skaityti_eilute("Atšaukiamo skrydžio id: ", h_skrydzio_id, sizeof h_skrydzio_id))
+        return;
+
+    printf("Ar tikrai atšaukti skrydį id=%s ir visus jo bilietus? (t/n): ",
+           h_skrydzio_id);
+    fflush(stdout);
+    if (!skaityti_eilute("", atsakymas, sizeof atsakymas)
+        || (atsakymas[0] != 't' && atsakymas[0] != 'T')) {
+        printf("Operacija atšaukta.\n");
+        return;
+    }
+
+    /* Viena transakcija: pirmiausia šalinami vaikai, paskui pats skrydis. */
+    EXEC SQL DELETE FROM bagazas
+         WHERE skrydzio_id = :h_skrydzio_id;
+    if (sql_klaida("skrydžio bagažo šalinimas")) {
+        atsukti_transakcija();
+        return;
+    }
+    bagazo_kiekis = sqlca.sqlerrd[2];
+
+    EXEC SQL DELETE FROM bilietas
+         WHERE skrydzio_id = :h_skrydzio_id;
+    if (sql_klaida("skrydžio bilietų šalinimas")) {
+        atsukti_transakcija();
+        return;
+    }
+    bilietu_kiekis = sqlca.sqlerrd[2];
+
+    EXEC SQL DELETE FROM skrydis
+         WHERE id = :h_skrydzio_id;
+    if (sql_klaida("skrydžio šalinimas")) {
+        atsukti_transakcija();
+        return;
+    }
+    if (sqlca.sqlerrd[2] == 0) {
+        printf("Skrydis su id=%s nerastas; transakcija atsukta.\n", h_skrydzio_id);
+        atsukti_transakcija();
+        return;
+    }
+
+    patvirtinti_transakcija();
+    printf("Skrydis id=%s atšauktas viena transakcija: grąžinta %ld bilietų, "
+           "pašalinta %ld bagažo įrašų.\n",
+           h_skrydzio_id, bilietu_kiekis, bagazo_kiekis);
+}
+
+static void spausdinti_meniu(void)
+{
+    printf("\n================ ORO LINIJŲ VALDYMAS ================\n");
+    printf(" 1) Ieškoti skrydžių su laisvomis vietomis pagal maršrutą (paieška)\n");
+    printf(" 2) Peržiūrėti kliento bilietus ir bagažą (paieška)\n");
+    printf(" 3) Užregistruoti naują klientą (įvedimas)\n");
+    printf(" 4) Suplanuoti naują skrydį (įvedimas)\n");
+    printf(" 5) Parduoti bilietą ir užregistruoti bagažą (įvedimas, transakcija)\n");
+    printf(" 6) Perkelti keleivį į kitą vietą (atnaujinimas)\n");
+    printf(" 7) Užregistruoti skrydžio vėlavimą (atnaujinimas)\n");
+    printf(" 8) Atšaukti vieno keleivio bilietą (trynimas)\n");
+    printf(" 9) Atšaukti skrydį ir grąžinti bilietus (trynimas, transakcija)\n");
+    printf("10) Rodyti visus maršrutus (sąrašas)\n");
+    printf("11) Rodyti visus orlaivius (sąrašas)\n");
+    printf("12) Rodyti visus klientus (sąrašas)\n");
+    printf("13) Rodyti visus skrydžius (sąrašas)\n");
+    printf("14) Rodyti visus bilietus (sąrašas)\n");
+    printf(" 0) Išeiti\n");
+    printf("====================================================\n");
+}
+
+int main(void)
+{
+    char pasirinkimas[32];
+
+    if (!prisijungti())
+        return EXIT_FAILURE;
+
+    for (;;) {
+        if (isatty(STDOUT_FILENO))
+            printf("\033[2J\033[H");
+        printf("Prisijungta: %s (vartotojas: %s)\n", h_target, h_user);
+        spausdinti_meniu();
+        if (!skaityti_eilute("Pasirinkimas: ", pasirinkimas, sizeof pasirinkimas))
+            break;
+
+        if (strcmp(pasirinkimas, "0") == 0)
+            break;
+        else if (strcmp(pasirinkimas, "1") == 0)
+            ieskoti_laisvu_skrydziu();
+        else if (strcmp(pasirinkimas, "2") == 0)
+            rodyti_kliento_keliones();
+        else if (strcmp(pasirinkimas, "3") == 0)
+            uzregistruoti_klienta();
+        else if (strcmp(pasirinkimas, "4") == 0)
+            suplanuoti_skrydi();
+        else if (strcmp(pasirinkimas, "5") == 0)
+            parduoti_bileta_su_bagazu();
+        else if (strcmp(pasirinkimas, "6") == 0)
+            perkelti_keleivi();
+        else if (strcmp(pasirinkimas, "7") == 0)
+            uzregistruoti_velavima();
+        else if (strcmp(pasirinkimas, "8") == 0)
+            atsaukti_bileta();
+        else if (strcmp(pasirinkimas, "9") == 0)
+            atsaukti_skrydi();
+        else if (strcmp(pasirinkimas, "10") == 0)
+            (void)rodyti_marsrutus();
+        else if (strcmp(pasirinkimas, "11") == 0)
+            (void)rodyti_lektuvus();
+        else if (strcmp(pasirinkimas, "12") == 0)
+            (void)rodyti_klientus();
+        else if (strcmp(pasirinkimas, "13") == 0)
+            (void)rodyti_skrydzius();
+        else if (strcmp(pasirinkimas, "14") == 0)
+            (void)rodyti_biletus();
+        else
+            printf("Neteisingas pasirinkimas.\n");
+
+        (void)skaityti_eilute("\nPaspauskite Enter, kad tęstumėte... ",
+                              pasirinkimas, sizeof pasirinkimas);
+    }
+
+    EXEC SQL DISCONNECT ALL;
+    printf("\nBaigta.\n");
+    return EXIT_SUCCESS;
+}

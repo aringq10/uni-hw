@@ -1,7 +1,4 @@
--- ----------------------------------------------------------------------------
--- 1) Skrydžių su maršrutu, orlaiviu ir laisvų vietų skaičiumi vaizdas.
--- ----------------------------------------------------------------------------
-CREATE VIEW v_skrydziai AS
+CREATE VIEW v_skrydziai_laisvos_vietos AS
 SELECT
     s.id AS skrydzio_id,
     m.isvykimo_vieta,
@@ -19,27 +16,6 @@ FROM
     LEFT JOIN bilietas AS b ON b.skrydzio_id = s.id
 GROUP BY 1, 2, 3, 4, 5, 6, 7, 8;
 
--- ----------------------------------------------------------------------------
--- 2) Klientų ir jų bilietų (skrydžių) vaizdas.
--- ----------------------------------------------------------------------------
-CREATE VIEW v_klientu_skrydziai AS
-SELECT
-    k.id            AS kliento_id,
-    k.el_pastas,
-    b.skrydzio_id,
-    b.vieta,
-    m.isvykimo_vieta,
-    m.atvykimo_vieta,
-    s.isvykimo_data
-FROM
-    klientas    AS k
-    JOIN bilietas   AS b ON b.kliento_id = k.id
-    JOIN skrydis    AS s ON s.id = b.skrydzio_id
-    JOIN marsrutas  AS m ON m.id = s.marsruto_id;
-
--- ----------------------------------------------------------------------------
--- 3) Bagažo suvestinė pagal skrydį ir likusi bagažo talpa.
--- ----------------------------------------------------------------------------
 CREATE VIEW v_skrydzio_bagazas AS
 SELECT
     s.id AS skrydzio_id,
